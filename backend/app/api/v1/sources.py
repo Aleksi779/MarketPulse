@@ -73,14 +73,15 @@ async def list_sources(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    # Include the most recent failed collection even after a later success.
-    # The correlated lookup uses the source/start-time index.
+    # Only expose a failure while it is the source's current result.
+    # Historical failures remain available in the collection history.
     last_failed_id = (
         select(CollectionJob.id)
         .where(
             CollectionJob.source_id == MonitoringSource.id,
             CollectionJob.user_id == user.id,
             CollectionJob.status == "failed",
+            MonitoringSource.last_execution_status == "failed",
         )
         .order_by(CollectionJob.started_at.desc(), CollectionJob.id.desc())
         .limit(1)

@@ -63,19 +63,55 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
   const hadActiveJobs = useRef(false);
   const polling = useRef(false);
   const lastSourceRefresh = useRef(0);
+  const sourcesRef = useRef<Source[]>([]);
+  const issueCheckpoints = useRef<Record<string, string | null>>({});
+  sourcesRef.current = sources;
 
   function showCollectionIssue(sourceId: string, issue: CollectorIssue) {
+    issueCheckpoints.current[sourceId] = sourcesRef.current.find((source) => source.id === sourceId)?.last_checked_at ?? null;
     setCollectionIssues((previous) => ({ ...previous, [sourceId]: issue }));
     toastRef.current(issue.title, "error");
+  }
+
+  function applySources(items: Source[]) {
+    const visible = items.filter((source) => source.source_type !== "demo");
+    setSources(visible);
+    const resolved = visible.filter((source) =>
+      source.id in issueCheckpoints.current &&
+      (source.last_execution_status === "success" || source.last_execution_status === "failed") &&
+      source.last_checked_at && source.last_checked_at !== issueCheckpoints.current[source.id]
+    ).map((source) => source.id);
+    if (resolved.length) {
+      for (const id of resolved) delete issueCheckpoints.current[id];
+      setCollectionIssues((previous) => {
+        const next = { ...previous };
+        for (const id of resolved) delete next[id];
+        return next;
+      });
+    }
   }
 
   function finishCollection(job: Job, sourceId: string, sourceType: SourceType) {
     pendingCollections.current.delete(job.id);
     setManualJobs((previous) => { const next = { ...previous }; delete next[sourceId]; return next; });
     setRunningJobs((previous) => { const next = { ...previous }; delete next[sourceId]; return next; });
-    if (job.status === "succeeded") {
+    if (job.status === "succeeded" || job.status === "failed") {
+      delete issueCheckpoints.current[sourceId];
       setCollectionIssues((previous) => { const next = { ...previous }; delete next[sourceId]; return next; });
+      setSources((previous) => previous.map((source) => source.id !== sourceId ? source : {
+        ...source,
+        last_execution_status: job.status === "succeeded" ? "success" : "failed",
+        last_checked_at: job.finished_at ?? job.started_at,
+        last_failed_job: job.status === "failed" ? job : null,
+      }));
+    }
+    if (job.status === "succeeded") {
       toastRef.current(`შეგროვება დასრულდა · ${job.records_collected} პროდუქტი.`);
+    } else if (job.status === "failed") {
+      toastRef.current(explainCollectorError({
+        category: job.error_category, message: job.error_message,
+        httpStatus: job.http_status_code, sourceType,
+      }).title, "error");
     } else {
       showCollectionIssue(sourceId, explainCollectorError({
         category: job.error_category, message: job.error_message,
@@ -89,7 +125,7 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
     setError("");
     try {
       const [sourceData, jobData] = await Promise.all([api.sources(), api.activeJobs().catch(() => ({ items: [] as Job[] }))]);
-      setSources(sourceData.items.filter((source) => source.source_type !== "demo"));
+      applySources(sourceData.items);
       const activeJobs = activeCollectionJobs(jobData.items);
       setRunningJobs(activeJobs);
       hadActiveJobs.current = Object.keys(activeJobs).length > 0;
@@ -150,7 +186,7 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
         if (refreshSources || Date.now() - lastSourceRefresh.current >= 10000) {
           const sourceData = await api.sources();
           if (active) {
-            setSources(sourceData.items.filter((source) => source.source_type !== "demo"));
+            applySources(sourceData.items);
             lastSourceRefresh.current = Date.now();
           }
         }
@@ -508,7 +544,7 @@ function SourceEditor({ open, source, sourceIssue, onOpenChange, onSave, onToast
 
 function SavedCollectionIssue({ source }: { source: Source }) {
   const job = source.last_failed_job;
-  if (!job) return null;
+  if (source.last_execution_status !== "failed" || !job) return null;
   const issue = explainCollectorError({
     category: job.error_category, message: job.error_message,
     httpStatus: job.http_status_code, sourceType: source.source_type,
