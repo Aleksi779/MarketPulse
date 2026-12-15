@@ -106,6 +106,13 @@ async def create_rule(payload: RuleCreate, db: AsyncSession = Depends(get_db), u
 @router.put("/notification-rules/{rule_id}")
 async def update_rule(rule_id: str, payload: NotificationRuleUpdate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     rule = await db.scalar(select(NotificationRule).where(NotificationRule.id == rule_id, NotificationRule.user_id == user.id))
+    if rule and rule.managed_key == PRICE_ALERT_KEY:
+        if payload.model_fields_set != {"is_enabled"} or payload.is_enabled is None:
+            raise HTTPException(status_code=422, detail="Only the automatic rule's enabled state can be changed")
+        rule.is_enabled = payload.is_enabled
+        await db.commit()
+        await db.refresh(rule)
+        return rule
     if rule is None or rule.managed_key is not None:
         raise HTTPException(status_code=404, detail="Editable notification rule not found")
     values = {**{key: getattr(rule, key) for key in (

@@ -20,6 +20,7 @@ export interface Source {
   last_checked_at?: string | null;
   last_success_at?: string | null;
   last_execution_status: string;
+  last_failed_job?: Job | null;
   next_run_at?: string | null;
   created_at: string;
 }

@@ -299,8 +299,13 @@ export function AlertsView({ onToast }: { onToast: Toast }) {
 
 function RuleCard({ rule, sources, products, telegramConfigured, busy, onEdit, onToggle, onDelete }: { rule: Rule; sources: Map<string, string>; products: Map<string, string>; telegramConfigured: boolean; busy: boolean; onEdit: () => void; onToggle: () => void; onDelete: () => void }) {
   if (rule.managed_key === "all_price_changes") return <div className="rounded-xl border border-primary/30 bg-primary/[.035] p-3.5">
-    <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">ფასის ნებისმიერი ცვლილება <Badge variant="success">ავტომატური</Badge></div>
-    <p className="mt-1 text-xs leading-5 text-muted-foreground">ყველა მიმდინარე და მომავალი პროდუქტი · ფასის მატება ან კლება. შემოწმება ხდება პარსერის შეგროვებისას.</p>
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">ფასის ნებისმიერი ცვლილება <Badge variant={rule.is_enabled ? "success" : "muted"}>ავტომატური</Badge></div>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">ყველა მიმდინარე და მომავალი პროდუქტი · ფასის მატება ან კლება. შემოწმება ხდება პარსერის შეგროვებისას.</p>
+      </div>
+      <Button size="sm" variant="outline" disabled={busy} onClick={onToggle}>{rule.is_enabled ? "გამორთვა" : "ჩართვა"}</Button>
+    </div>
   </div>;
   const parserNames = (rule.source_ids ?? []).map((id) => sources.get(id)).filter(Boolean);
   const selectedProducts = (rule.product_ids ?? []).map((id) => products.get(id)).filter(Boolean);

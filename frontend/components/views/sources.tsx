@@ -62,6 +62,7 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
   toastRef.current = onToast;
   const hadActiveJobs = useRef(false);
   const polling = useRef(false);
+  const lastSourceRefresh = useRef(0);
 
   function showCollectionIssue(sourceId: string, issue: CollectorIssue) {
     setCollectionIssues((previous) => ({ ...previous, [sourceId]: issue }));
@@ -92,6 +93,7 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
       const activeJobs = activeCollectionJobs(jobData.items);
       setRunningJobs(activeJobs);
       hadActiveJobs.current = Object.keys(activeJobs).length > 0;
+      lastSourceRefresh.current = Date.now();
     }
     catch (err) { setError(err instanceof Error ? err.message : "პარსერების ჩატვირთვა ვერ მოხერხდა"); }
     finally { setLoading(false); }
@@ -145,9 +147,12 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
         const refreshSources = hasActiveJobs || hadActiveJobs.current;
         setRunningJobs(activeJobs);
         hadActiveJobs.current = hasActiveJobs;
-        if (refreshSources) {
+        if (refreshSources || Date.now() - lastSourceRefresh.current >= 10000) {
           const sourceData = await api.sources();
-          if (active) setSources(sourceData.items.filter((source) => source.source_type !== "demo"));
+          if (active) {
+            setSources(sourceData.items.filter((source) => source.source_type !== "demo"));
+            lastSourceRefresh.current = Date.now();
+          }
         }
       } catch {
         // Keep showing the last known running state and retry on the next poll.
@@ -156,7 +161,9 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
       }
     };
     const timer = window.setInterval(() => void refreshStatuses(), 2000);
-    return () => { active = false; window.clearInterval(timer); };
+    const onVisible = () => { if (document.visibilityState === "visible") void refreshStatuses(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { active = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, []);
 
   function openCreate() { setEditing(null); setEditorOpen(true); }
@@ -278,7 +285,7 @@ export function SourcesView({ onToast, onViewProducts }: { onToast: Toast; onVie
     {error && <div className="mb-5"><ErrorState message={error} retry={() => void load()} /></div>}
     {loading ? <LoadingState label="პარსერები იტვირთება" /> : sources.length === 0 ? <Card><EmptyState title="პარსერი ჯერ არ დაგიმატებია" description="დაამატე საჯაროდ ხელმისაწვდომი პროდუქტის გვერდი, RSS არხი ან API. შეამოწმე კავშირი და გაუშვი პირველი შეგროვება — რეალური მონაცემები ამის შემდეგ გამოჩნდება." actionLabel="პირველი პარსერის დამატება" onAction={openCreate} /></Card> : <div className="grid gap-4">{sources.map((source) => {
       const result = testResults[source.id];
-      return <div key={source.id} className="space-y-2"><SourceCard source={source} busy={busyId === source.id} collectionJob={manualJobs[source.id] ?? runningJobs[source.id]} testResult={result?.state === "success" ? result.message : undefined} onViewProducts={() => onViewProducts(source.id)} onEdit={() => openEdit(source)} onToggle={() => void toggleSource(source)} onTest={() => void testSource(source)} onCollect={() => void runCollection(source)} onDelete={() => void deleteSource(source)} onJobs={() => void openJobs(source)} /><SourceTestNotice result={result} />{collectionIssues[source.id] && <div className="space-y-1"><InlineCollectorIssue issue={collectionIssues[source.id]} /><button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => setCollectionIssues((previous) => { const next = { ...previous }; delete next[source.id]; return next; })}>შეტყობინების დახურვა</button></div>}</div>;
+      return <div key={source.id} className="space-y-2"><SourceCard source={source} busy={busyId === source.id} collectionJob={manualJobs[source.id] ?? runningJobs[source.id]} testResult={result?.state === "success" ? result.message : undefined} onViewProducts={() => onViewProducts(source.id)} onEdit={() => openEdit(source)} onToggle={() => void toggleSource(source)} onTest={() => void testSource(source)} onCollect={() => void runCollection(source)} onDelete={() => void deleteSource(source)} onJobs={() => void openJobs(source)} /><SavedCollectionIssue source={source} /><SourceTestNotice result={result} />{collectionIssues[source.id] && <div className="space-y-1"><InlineCollectorIssue issue={collectionIssues[source.id]} /><button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => setCollectionIssues((previous) => { const next = { ...previous }; delete next[source.id]; return next; })}>შეტყობინების დახურვა</button></div>}</div>;
     })}</div>}
 
     <SourceEditor open={editorOpen} source={editing} sourceIssue={editorSourceIssue} onOpenChange={setEditorOpen} onSave={saveSource} onToast={onToast} />
@@ -497,6 +504,21 @@ function SourceEditor({ open, source, sourceIssue, onOpenChange, onSave, onToast
     {error && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">{error}</div>}
     <div className="flex justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>გაუქმება</Button><Button disabled={saving}>{saving ? "ინახება…" : source ? "ცვლილებების შენახვა" : "პარსერის შექმნა"}</Button></div>
   </form></DialogContent></Dialog>;
+}
+
+function SavedCollectionIssue({ source }: { source: Source }) {
+  const job = source.last_failed_job;
+  if (!job) return null;
+  const issue = explainCollectorError({
+    category: job.error_category, message: job.error_message,
+    httpStatus: job.http_status_code, sourceType: source.source_type,
+  });
+  return <details open={source.last_execution_status === "failed" || undefined} className="rounded-xl border border-rose-300 bg-rose-50 p-3 dark:border-rose-900 dark:bg-rose-950/30">
+    <summary className="cursor-pointer text-sm font-semibold text-rose-800 dark:text-rose-200">
+      {source.last_execution_status === "failed" ? "ბოლო შეგროვება შეცდომით დასრულდა" : "წინა შეგროვების შეცდომა"} · {formatDate(job.started_at)} · დეტალები
+    </summary>
+    <div className="mt-3"><InlineCollectorIssue issue={issue} /></div>
+  </details>;
 }
 
 function InlineCollectorIssue({ issue }: { issue?: CollectorIssue | null }) {

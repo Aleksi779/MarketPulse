@@ -73,11 +73,36 @@ async def list_sources(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    query = select(MonitoringSource).where(MonitoringSource.user_id == user.id, MonitoringSource.source_type != "demo")
+    # Include the most recent failed collection even after a later success.
+    # The correlated lookup uses the source/start-time index.
+    last_failed_id = (
+        select(CollectionJob.id)
+        .where(
+            CollectionJob.source_id == MonitoringSource.id,
+            CollectionJob.user_id == user.id,
+            CollectionJob.status == "failed",
+        )
+        .order_by(CollectionJob.started_at.desc(), CollectionJob.id.desc())
+        .limit(1)
+        .correlate(MonitoringSource)
+        .scalar_subquery()
+    )
+    query = (
+        select(MonitoringSource, CollectionJob)
+        .outerjoin(CollectionJob, CollectionJob.id == last_failed_id)
+        .where(MonitoringSource.user_id == user.id, MonitoringSource.source_type != "demo")
+    )
     if active is not None:
         query = query.where(MonitoringSource.is_active.is_(active))
-    sources = list((await db.scalars(query.order_by(MonitoringSource.created_at.desc()).limit(limit).offset(offset))).all())
-    return {"items": [source_response(source) for source in sources], "limit": limit, "offset": offset}
+    rows = (await db.execute(query.order_by(MonitoringSource.created_at.desc()).limit(limit).offset(offset))).all()
+    return {
+        "items": [
+            {**source_response(source), "last_failed_job": job_response(job, source.name) if job else None}
+            for source, job in rows
+        ],
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
