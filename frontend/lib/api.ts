@@ -4,11 +4,12 @@ const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000
 
 type TelegramSettings = {
   configured: boolean;
-  chat_id?: string | null;
   bot_configured: boolean;
   bot_status: "ready" | "unconfigured" | "invalid" | "mismatch" | "unavailable";
   bot_url?: string | null;
 };
+
+type TelegramLink = { link_id: string; link_url: string; expires_in_seconds: number };
 
 export class ApiError extends Error {
   constructor(
@@ -121,7 +122,8 @@ export const api = {
   updateRule: (id: string, value: Record<string, unknown>) => request<Rule>(`/notification-rules/${id}`, json("PUT", value)),
   deleteRule: (id: string) => request<void>(`/notification-rules/${id}`, json("DELETE")),
   telegramSettings: () => request<TelegramSettings>("/settings/telegram"),
-  saveTelegramSettings: (value: { chat_id: string | null }) => request<TelegramSettings>("/settings/telegram", json("PUT", value)),
+  createTelegramLink: () => request<TelegramLink>("/settings/telegram/link", json("POST", {})),
+  telegramLinkStatus: (id: string) => request<{ status: "pending" | "connected" | "expired" }>(`/settings/telegram/link/${id}`),
   testTelegram: () => request<{ ok: boolean }>("/settings/telegram/test", json("POST")),
   integrations: () => request<{ gemini_configured: boolean; gemini_model: string; telegram_global_bot_configured: boolean }>("/settings/integrations"),
   testGemini: () => request<{ ok: boolean; model: string }>("/settings/integrations/gemini/test", json("POST")),

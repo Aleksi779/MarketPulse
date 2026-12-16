@@ -193,7 +193,21 @@ export function ProductsView({ onToast, globalSearch = "", selectedSourceId, onS
     })).sort((a, b) => a.source_name.localeCompare(b.source_name, "ka"));
   }, [filtered]);
   const activeSources = sources.filter((source) => source.is_active);
-  const selectedSource = activeSources.find((source) => source.id === selectedSourceId);
+  const parserOptions = useMemo(() => {
+    const options = new Map<string, Pick<Source, "id" | "name" | "is_active">>();
+    for (const source of sources) {
+      if (source.source_type !== "demo") options.set(source.id, source);
+    }
+    // Keep the current parser selectable even if the product response has it
+    // but the source list is temporarily stale or incomplete.
+    for (const group of grouped) {
+      if (!options.has(group.source_id)) {
+        options.set(group.source_id, { id: group.source_id, name: group.source_name, is_active: true });
+      }
+    }
+    return Array.from(options.values()).sort((a, b) => a.name.localeCompare(b.name, "ka"));
+  }, [grouped, sources]);
+  const selectedSource = parserOptions.find((source) => source.id === selectedSourceId);
 
   useEffect(() => {
     setOpenGroups(selectedSourceId ? { [selectedSourceId]: true } : {});
@@ -201,7 +215,7 @@ export function ProductsView({ onToast, globalSearch = "", selectedSourceId, onS
 
   return <>
     <PageHeading eyebrow="პროდუქტების მონიტორინგი" title="პროდუქტები" description="ნახე პარსერებით შეგროვებული მიმდინარე ფასი, ხელმისაწვდომობა და ისტორია. თითოეული პროდუქტი შესაბამის პარსერთან ჯგუფდება." action={<Button onClick={openCreate} disabled={!activeSources.length}><Plus size={16} /> პროდუქტის დამატება</Button>} />
-    <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div className="flex w-full flex-wrap gap-2 sm:w-auto"><div className="relative w-full max-w-sm"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" /><Input aria-label="პროდუქტების ძიება" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="მოძებნე სახელი, ბრენდი ან კატეგორია…" className="pl-9" /></div><select aria-label="პარსერით გაფილტვრა" value={selectedSourceId ?? ""} onChange={(event) => onSelectSource(event.target.value || null)} className="h-10 min-w-[210px] rounded-xl border border-input bg-background px-3 text-sm"><option value="">ყველა პარსერი</option>{activeSources.map((source) => <option key={source.id} value={source.id}>{source.name}</option>)}</select></div><div className="flex flex-wrap items-center gap-3"><span className="text-xs text-muted-foreground">{filtered.length} პროდუქტი · {activeSources.length} აქტიური პარსერი</span>{selectedSource && <Button size="sm" variant="outline" disabled={!!exportingSourceId} onClick={() => void exportParserProducts({ source_id: selectedSource.id, source_name: selectedSource.name })}><Download size={14} />{exportingSourceId === selectedSource.id ? "მზადდება…" : "არჩეული პარსერის CSV"}</Button>}</div></div>
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div className="flex w-full flex-wrap gap-2 sm:w-auto"><div className="relative w-full max-w-sm"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" /><Input aria-label="პროდუქტების ძიება" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="მოძებნე სახელი, ბრენდი ან კატეგორია…" className="pl-9" /></div><select aria-label="პარსერით გაფილტვრა" value={selectedSourceId ?? ""} onChange={(event) => onSelectSource(event.target.value || null)} className="h-10 min-w-[210px] rounded-xl border border-input bg-background px-3 text-sm"><option value="">ყველა პარსერი</option>{parserOptions.map((source) => <option key={source.id} value={source.id}>{source.name}{source.is_active ? "" : " · შეჩერებულია"}</option>)}</select></div><div className="flex flex-wrap items-center gap-3"><span className="text-xs text-muted-foreground">{filtered.length} პროდუქტი · {activeSources.length} აქტიური პარსერი</span>{selectedSource && <Button size="sm" variant="outline" disabled={!!exportingSourceId} onClick={() => void exportParserProducts({ source_id: selectedSource.id, source_name: selectedSource.name })}><Download size={14} />{exportingSourceId === selectedSource.id ? "მზადდება…" : "არჩეული პარსერის CSV"}</Button>}</div></div>
     {error && <div className="mb-5"><ErrorState message={error} retry={() => void load()} /></div>}
     {loading && !products.length ? <LoadingState label="პროდუქტები იტვირთება" /> : !filtered.length ? <Card><EmptyState title="რეალური პროდუქტის ჩანაწერები ჯერ არ არის" description={activeSources.length ? "გაუშვი პარსერის შეგროვება, რომ პროდუქტები ავტომატურად აღმოაჩინოს, ან დაამატე კონკრეტული პროდუქტი ხელით." : "ჯერ დაამატე და შეამოწმე რეალური პარსერი. პროდუქტის მონაცემები მისგან შეგროვდება."} actionLabel={activeSources.length ? "პროდუქტის დამატება" : undefined} onAction={activeSources.length ? openCreate : undefined} /></Card> : <Card><CardContent className="p-0"><div className="table-scroll"><table className="w-full min-w-[920px] text-left"><thead><tr className="table-head border-b border-border bg-muted/40"><th className="px-5 py-3.5">პროდუქტი</th><th className="px-3 py-3.5">პარსერი</th><th className="px-3 py-3.5">მიმდინარე ფასი</th><th className="px-3 py-3.5">ცვლილება · 30 დღე</th><th className="px-3 py-3.5">ხელმისაწვდომობა</th><th className="px-3 py-3.5">თარიღი · შემოწმება</th><th className="px-4 py-3.5 text-right">ქმედებები</th></tr></thead><tbody>{grouped.flatMap((group) => {
               const isOpen = Boolean(openGroups[group.source_id]);

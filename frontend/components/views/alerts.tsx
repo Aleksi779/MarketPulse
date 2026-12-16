@@ -12,6 +12,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { EmptyState, ErrorState, LoadingState, PageHeading, statusVariant } from "@/components/views/shared";
+import { TelegramConnectionCard } from "@/components/views/telegram-connection";
 
 type Toast = (message: string, type?: "success" | "error") => void;
 type Direction = "either" | "increase" | "decrease";
@@ -231,6 +232,7 @@ export function AlertsView({ onToast }: { onToast: Toast }) {
   return <>
     <PageHeading eyebrow="მონიტორინგი და წესები" title="Alerts" description="ფასის ავტომატური შეტყობინებები უკვე ჩართულია. სურვილის შემთხვევაში დაამატე საკუთარი წესები." />
     {error && <div className="mb-5"><ErrorState message={error} retry={() => void load()} /></div>}
+    <div className="mb-5 max-w-2xl"><TelegramConnectionCard onToast={onToast} onConfiguredChange={setTelegramConfigured} /></div>
     <div className="grid gap-5 xl:grid-cols-[1.1fr_.9fr]">
       <Card><CardContent className="p-5">
         <div className="mb-4 flex items-center justify-between"><div><h2 className="font-semibold">ბოლო შეტყობინებები</h2><p className="mt-1 text-xs text-muted-foreground">წაუკითხავი შეტყობინება მონიშნულია ფერით.</p></div><Bell size={17} className="text-primary" /></div>
@@ -250,7 +252,7 @@ export function AlertsView({ onToast }: { onToast: Toast }) {
         {!rules.length ? <EmptyState title="Alerts წესი ჯერ არ გაქვს" description={activeSources.length ? "აირჩიე პარსერი, პროდუქტები, შესამოწმებელი ველები და ინტერვალი." : "წესის შესაქმნელად ჯერ დაამატე და ჩართე მინიმუმ ერთი პარსერი."} actionLabel={activeSources.length ? "წესის დამატება" : undefined} onAction={activeSources.length ? openCreate : undefined} /> : <div className="space-y-3">
           {rules.map((rule) => <RuleCard key={rule.id} rule={rule} sources={sourceNames} products={productNames} telegramConfigured={telegramConfigured} busy={busy === rule.id} onEdit={() => openEdit(rule)} onToggle={() => void toggleRule(rule)} onDelete={() => void deleteRule(rule)} />)}
         </div>}
-        <div className="mt-5 rounded-xl border border-border bg-muted/30 p-4"><div className="flex items-center gap-2 text-sm font-semibold"><Send size={15} className="text-primary" /> შეტყობინების არხები</div><p className="mt-1 text-xs leading-5 text-muted-foreground">შეტყობინება გამოჩნდება აპში. Telegram-ის ასარჩევად ჯერ მიუთითე პირადი chat ID პარამეტრებში{telegramConfigured ? " — კავშირი გამართულია." : "."}</p></div>
+        <div className="mt-5 rounded-xl border border-border bg-muted/30 p-4"><div className="flex items-center gap-2 text-sm font-semibold"><Send size={15} className="text-primary" /> შეტყობინების არხები</div><p className="mt-1 text-xs leading-5 text-muted-foreground">შეტყობინება აპში ყოველთვის გამოჩნდება{telegramConfigured ? " და Telegram-შიც გაიგზავნება — კავშირი გამართულია." : ". Telegram-ის დასაკავშირებლად გამოიყენე გვერდის ზედა ნაწილში მოცემული ფორმა."}</p></div>
       </CardContent></Card>
     </div>
 

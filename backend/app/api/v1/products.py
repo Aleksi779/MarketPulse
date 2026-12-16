@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.sql import func as sql_func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -135,18 +135,18 @@ async def delete_source_products(source_id: str, db: AsyncSession = Depends(get_
     )
     if source is None:
         raise HTTPException(status_code=404, detail="Source not found")
-    products = list((await db.scalars(
-        select(Product)
+    deleted = await db.execute(
+        delete(Product)
         .where(
             Product.source_id == source_id,
             Product.user_id == user.id,
             Product.is_demo.is_(False),
         )
-    )).all())
-    for product in products:
-        await db.delete(product)
+        .returning(Product.id)
+    )
+    deleted_count = len(deleted.scalars().all())
     await db.commit()
-    return {"deleted_count": len(products)}
+    return {"deleted_count": deleted_count}
 
 
 @router.get("/{product_id}")
@@ -232,8 +232,13 @@ async def update_product(product_id: str, payload: ProductUpdate, db: AsyncSessi
 
 @router.delete("/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_product(product_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    product = await owned_product(db, user, product_id)
-    await db.delete(product)
+    deleted = await db.execute(
+        delete(Product)
+        .where(Product.id == product_id, Product.user_id == user.id)
+        .returning(Product.id)
+    )
+    if deleted.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Product not found")
     await db.commit()
     return None
 

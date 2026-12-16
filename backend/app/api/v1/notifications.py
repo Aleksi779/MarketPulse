@@ -1,22 +1,43 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import or_, select
+import hashlib
+import logging
+import secrets
+from datetime import timedelta, timezone
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.provider import AIOutputError, AIUnavailable, generate_text
 from app.api.v1.helpers import notification_response
 from app.core.config import settings
 from app.core.security import enforce_rate_limit, get_current_user
-from app.db.models import ChangeEvent, MonitoringSource, Notification, NotificationRule, Product, User, utcnow
+from app.db.models import ChangeEvent, MonitoringSource, Notification, NotificationRule, Product, TelegramLinkToken, User, utcnow
 from app.db.session import get_db
 from app.schemas.monitoring import RuleCreate
-from app.schemas.settings import NotificationRuleUpdate, TelegramSettings
+from app.schemas.settings import NotificationRuleUpdate
 from app.services.managed_alerts import PRICE_ALERT_KEY
 from app.services.notifications import send_telegram
-from app.services.telegram import bot_url, shared_bot_status
+from app.services.telegram import bot_url, ensure_telegram_webhook, shared_bot_status, validate_webhook_secret
 
 router = APIRouter(tags=["Notifications", "Settings"])
+logger = logging.getLogger(__name__)
+TELEGRAM_LINK_TTL_SECONDS = 600
+
+
+def _is_expired(link_token: TelegramLinkToken) -> bool:
+    expires_at = link_token.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= utcnow()
+
+
+async def _send_telegram_link_reply(chat_id: str, message: str) -> None:
+    try:
+        await send_telegram(chat_id, message)
+    except RuntimeError as exc:
+        logger.warning("Could not send Telegram account-link reply", extra={"reason": str(exc)[:240]})
 
 
 @router.get("/notifications")
@@ -168,26 +189,140 @@ async def get_telegram_settings(user: User = Depends(get_current_user)):
     bot_status = await shared_bot_status()
     return {
         "configured": bool(bot_status == "ready" and user.telegram_chat_id),
-        "chat_id": user.telegram_chat_id,
         "bot_configured": bot_status == "ready",
         "bot_status": bot_status,
         "bot_url": bot_url(),
     }
 
 
-@router.put("/settings/telegram")
-async def update_telegram_settings(payload: TelegramSettings, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    chat_id = payload.chat_id.strip() if payload.chat_id else None
-    user.telegram_chat_id = chat_id or None
+@router.post("/settings/telegram/link")
+async def create_telegram_link(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    await enforce_rate_limit(request, f"telegram-link-{user.id}", limit=3, window_seconds=600)
+    setup_status = await ensure_telegram_webhook()
+    if setup_status == "conflict":
+        raise HTTPException(
+            status_code=409,
+            detail="ამ Telegram ბოტს სხვა აპლიკაციაში უკვე აქვს აქტიური webhook. ერთი ბოტი ერთდროულად მხოლოდ ერთ სისტემას აწვდის შეტყობინებებს; MarketPulse-ის დასაკავშირებლად ადმინისტრატორმა webhook უნდა გადაიტანოს ან ცალკე ბოტი გამოიყენოს.",
+        )
+    if setup_status == "https_required":
+        raise HTTPException(status_code=503, detail="Telegram-ის ავტომატური დაკავშირებისთვის MarketPulse საჯარო HTTPS მისამართზე უნდა იყოს გაშვებული.")
+    if setup_status != "ready":
+        raise HTTPException(status_code=503, detail="Telegram ბოტთან კავშირი მზად არ არის. გადაამოწმე სერვერზე ბოტის გასაღები და Telegram-ის კავშირი.")
+
+    bot = bot_url()
+    if not bot:
+        raise HTTPException(status_code=503, detail="Telegram ბოტის მისამართი სერვერზე სწორად არ არის მითითებული.")
+
+    raw_token = secrets.token_urlsafe(32)
+    await db.execute(delete(TelegramLinkToken).where(TelegramLinkToken.user_id == user.id))
+    link_token = TelegramLinkToken(
+        user_id=user.id,
+        token_hash=hashlib.sha256(raw_token.encode("utf-8")).hexdigest(),
+        expires_at=utcnow() + timedelta(seconds=TELEGRAM_LINK_TTL_SECONDS),
+    )
+    db.add(link_token)
     await db.commit()
-    return await get_telegram_settings(user)
+    return {
+        "link_id": link_token.id,
+        "link_url": f"{bot}?start=mp_{raw_token}",
+        "expires_in_seconds": TELEGRAM_LINK_TTL_SECONDS,
+    }
+
+
+@router.get("/settings/telegram/link/{link_id}")
+async def telegram_link_status(link_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    link_token = await db.scalar(select(TelegramLinkToken).where(
+        TelegramLinkToken.id == link_id,
+        TelegramLinkToken.user_id == user.id,
+    ))
+    if link_token is None or _is_expired(link_token):
+        return {"status": "expired"}
+    return {"status": "connected" if link_token.used_at else "pending"}
+
+
+@router.post("/telegram/webhook")
+async def receive_telegram_update(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    secret_header: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
+):
+    if not validate_webhook_secret(secret_header):
+        raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret")
+
+    update = await request.json()
+    message = update.get("message") if isinstance(update, dict) else None
+    if not isinstance(message, dict):
+        return {"ok": True}
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    chat_id = str(chat.get("id") or "")
+    message_text = str(message.get("text") or "").strip()
+    command = message_text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].casefold() if message_text else ""
+    if not chat_id or chat.get("type") != "private" or command != "/start":
+        return {"ok": True}
+
+    parts = message_text.split(maxsplit=1)
+    start_argument = parts[1].strip() if len(parts) > 1 else ""
+    if not start_argument.startswith("mp_"):
+        background_tasks.add_task(
+            _send_telegram_link_reply,
+            chat_id,
+            "MarketPulse-თან დასაკავშირებლად გახსენი აპლიკაციის Telegram სექციაში შექმნილი პირადი ბმული და დააჭირე Start-ს.",
+        )
+        return {"ok": True}
+
+    raw_token = start_argument[3:]
+    if not raw_token or len(raw_token) > 64:
+        background_tasks.add_task(_send_telegram_link_reply, chat_id, "დაკავშირების ბმული არასწორია. MarketPulse-ში შექმენი ახალი ბმული.")
+        return {"ok": True}
+
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    link_token = await db.scalar(
+        select(TelegramLinkToken)
+        .where(TelegramLinkToken.token_hash == token_hash)
+        .with_for_update()
+    )
+    if link_token is None or link_token.used_at is not None or _is_expired(link_token):
+        if link_token is not None:
+            await db.delete(link_token)
+            await db.commit()
+        background_tasks.add_task(_send_telegram_link_reply, chat_id, "დაკავშირების ბმულს ვადა გაუვიდა. MarketPulse-ში შექმენი ახალი ბმული.")
+        return {"ok": True}
+
+    linked_elsewhere = await db.scalar(select(User.id).where(User.telegram_chat_id == chat_id, User.id != link_token.user_id).limit(1))
+    if linked_elsewhere:
+        await db.delete(link_token)
+        await db.commit()
+        background_tasks.add_task(_send_telegram_link_reply, chat_id, "ეს Telegram ანგარიში MarketPulse-ის სხვა ანგარიშზეა დაკავშირებული. თუ მისი შეცვლა გჭირდება, ადმინისტრატორს დაუკავშირდი.")
+        return {"ok": True}
+
+    user = await db.scalar(select(User).where(User.id == link_token.user_id).with_for_update())
+    if user is None:
+        await db.delete(link_token)
+        await db.commit()
+        background_tasks.add_task(_send_telegram_link_reply, chat_id, "MarketPulse-ის ანგარიში ვერ მოიძებნა. შედი აპლიკაციაში და შექმენი ახალი ბმული.")
+        return {"ok": True}
+
+    user.telegram_chat_id = chat_id
+    link_token.used_at = utcnow()
+    await db.commit()
+    background_tasks.add_task(
+        _send_telegram_link_reply,
+        chat_id,
+        "Telegram წარმატებით დაუკავშირდა შენს MarketPulse ანგარიშს. ფასის ცვლილების შეტყობინებები ამ ჩატში მოგივა.",
+    )
+    return {"ok": True}
 
 
 @router.post("/settings/telegram/test")
 async def test_telegram(request: Request, user: User = Depends(get_current_user)):
     await enforce_rate_limit(request, f"telegram-test-{user.id}", limit=3, window_seconds=600)
     if not user.telegram_chat_id:
-        raise HTTPException(status_code=400, detail="Configure your personal Telegram chat ID first")
+        raise HTTPException(status_code=400, detail="ჯერ Telegram დაუკავშირე აპლიკაციას.")
     try:
         await send_telegram(user.telegram_chat_id, "MarketPulse-ის სატესტო შეტყობინება: Telegram კავშირი გამართულია.")
     except RuntimeError as exc:

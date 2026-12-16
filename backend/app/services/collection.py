@@ -5,8 +5,9 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.collectors.base import CollectionError, NormalizedRecord
 from app.collectors.registry import collector_for
@@ -75,16 +76,93 @@ async def _add_event(db, *, user_id, source, job_id, product, event_type, title,
     return event, notification_ids
 
 
-async def _capture_record(db, source: MonitoringSource, job: CollectionJob, record: NormalizedRecord, collected_at: datetime) -> tuple[list[str], int]:
+def _url_origin(raw_url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(raw_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            return None
+        return parsed.scheme.casefold(), parsed.hostname.rstrip(".").casefold(), parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+
+
+async def _preload_existing_products(db, source_id: str, records: list[NormalizedRecord]):
+    urls = {str(record.url) for record in records}
+    if not urls:
+        return {}, {}, {}
+
+    products = list((await db.scalars(
+        select(Product)
+        .where(Product.source_id == source_id, Product.product_url.in_(urls))
+        .with_for_update()
+    )).all())
+    products_by_url = {product.product_url: product for product in products}
+    product_ids = [product.id for product in products]
+    if not product_ids:
+        return products_by_url, {}, {}
+
+    latest_snapshot_rank = select(
+        ProductSnapshot.id.label("snapshot_id"),
+        ProductSnapshot.product_id.label("product_id"),
+        func.row_number().over(
+            partition_by=ProductSnapshot.product_id,
+            order_by=(ProductSnapshot.collected_at.desc(), ProductSnapshot.id.desc()),
+        ).label("rank"),
+    ).where(ProductSnapshot.product_id.in_(product_ids)).subquery()
+    latest_snapshots = list((await db.scalars(
+        select(ProductSnapshot)
+        .join(latest_snapshot_rank, ProductSnapshot.id == latest_snapshot_rank.c.snapshot_id)
+        .where(latest_snapshot_rank.c.rank == 1)
+    )).all())
+    snapshots_by_product_id = {snapshot.product_id: snapshot for snapshot in latest_snapshots}
+
+    latest_price_rank = select(
+        ProductSnapshot.id.label("snapshot_id"),
+        ProductSnapshot.product_id.label("product_id"),
+        func.row_number().over(
+            partition_by=ProductSnapshot.product_id,
+            order_by=(ProductSnapshot.collected_at.desc(), ProductSnapshot.id.desc()),
+        ).label("rank"),
+    ).where(ProductSnapshot.product_id.in_(product_ids), ProductSnapshot.price.is_not(None)).subquery()
+    latest_price_snapshots = list((await db.scalars(
+        select(ProductSnapshot)
+        .join(latest_price_rank, ProductSnapshot.id == latest_price_rank.c.snapshot_id)
+        .where(latest_price_rank.c.rank == 1)
+    )).all())
+    price_snapshots_by_product_id = {snapshot.product_id: snapshot for snapshot in latest_price_snapshots}
+    return products_by_url, snapshots_by_product_id, price_snapshots_by_product_id
+
+
+async def _capture_record(
+    db,
+    source: MonitoringSource,
+    job: CollectionJob,
+    record: NormalizedRecord,
+    collected_at: datetime,
+    *,
+    products_by_url: dict[str, Product] | None = None,
+    snapshots_by_product_id: dict[str, ProductSnapshot] | None = None,
+    price_snapshots_by_product_id: dict[str, ProductSnapshot] | None = None,
+    validated_origins: set[tuple[str, str, int]] | None = None,
+) -> tuple[list[str], int]:
     url = str(record.url)
     if source.source_type != "demo":
         try:
-            await validate_public_url(url)
-            if record.image_url:
-                await validate_public_url(record.image_url)
+            validated_origins = validated_origins if validated_origins is not None else set()
+            for candidate in (url, record.image_url):
+                if not candidate:
+                    continue
+                origin = _url_origin(candidate)
+                if origin and origin in validated_origins:
+                    continue
+                await validate_public_url(candidate)
+                if origin:
+                    validated_origins.add(origin)
         except UnsafeTarget as exc:
             raise CollectionError(f"Collected product URL was rejected: {exc}", "unsafe_product_url") from exc
-    product = await db.scalar(select(Product).where(Product.source_id == source.id, Product.product_url == url).with_for_update())
+    product = products_by_url.get(url) if products_by_url is not None else None
+    if products_by_url is None:
+        product = await db.scalar(select(Product).where(Product.source_id == source.id, Product.product_url == url).with_for_update())
     # Older versions archived deleted products instead of removing them. If one
     # reappears in a later scrape, restore it rather than silently skipping it.
     reactivated = product is not None and not product.is_active
@@ -112,14 +190,21 @@ async def _capture_record(db, source: MonitoringSource, job: CollectionJob, reco
             )
             db.add(product)
             await db.flush()
+        if products_by_url is not None:
+            products_by_url[url] = product
 
-    previous_snapshot = await db.scalar(
-        select(ProductSnapshot)
-        .where(ProductSnapshot.product_id == product.id)
-        .order_by(ProductSnapshot.collected_at.desc())
-        .limit(1)
-        .with_for_update()
-    )
+    if snapshots_by_product_id is not None:
+        previous_snapshot = snapshots_by_product_id.get(product.id)
+    elif created:
+        previous_snapshot = None
+    else:
+        previous_snapshot = await db.scalar(
+            select(ProductSnapshot)
+            .where(ProductSnapshot.product_id == product.id)
+            .order_by(ProductSnapshot.collected_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
     notifications: list[str] = []
     if created:
         _, ids = await _add_event(
@@ -138,12 +223,15 @@ async def _capture_record(db, source: MonitoringSource, job: CollectionJob, reco
     elif previous_snapshot:
         price_snapshot = previous_snapshot
         if price_snapshot.price is None and record.price is not None:
-            price_snapshot = await db.scalar(
-                select(ProductSnapshot)
-                .where(ProductSnapshot.product_id == product.id, ProductSnapshot.price.is_not(None))
-                .order_by(ProductSnapshot.collected_at.desc())
-                .limit(1)
-            )
+            if price_snapshots_by_product_id is not None:
+                price_snapshot = price_snapshots_by_product_id.get(product.id)
+            else:
+                price_snapshot = await db.scalar(
+                    select(ProductSnapshot)
+                    .where(ProductSnapshot.product_id == product.id, ProductSnapshot.price.is_not(None))
+                    .order_by(ProductSnapshot.collected_at.desc())
+                    .limit(1)
+                )
         old_price = price_snapshot.price if price_snapshot else None
         if old_price is not None and record.price is not None and old_price != record.price:
             pct = percentage_change(old_price, record.price)
@@ -223,6 +311,8 @@ async def _capture_record(db, source: MonitoringSource, job: CollectionJob, reco
         is_demo=source.source_type == "demo",
     )
     db.add(snapshot)
+    if snapshots_by_product_id is not None:
+        snapshots_by_product_id[product.id] = snapshot
     product.name = record.product_name
     product.description = record.description or product.description
     product.brand = record.brand or product.brand
@@ -327,6 +417,7 @@ async def run_collection_job(job_id: str) -> None:
             notification_ids: list[str] = []
             now = utcnow()
             seen: set[str] = set()
+            unique_records = list({str(record.url): record for record in collected.records}.values())
             async with AsyncSessionLocal() as db:
                 job = await db.get(CollectionJob, job_id)
                 source = await db.get(MonitoringSource, source_id)
@@ -336,12 +427,29 @@ async def run_collection_job(job_id: str) -> None:
                     saved_configuration = decrypt_source_config(source.configuration)
                     saved_configuration.update(collected.configuration_update)
                     source.configuration = encrypt_source_config(saved_configuration)
+                products_by_url, snapshots_by_product_id, price_snapshots_by_product_id = await _preload_existing_products(
+                    db, source.id, unique_records
+                )
+                validated_origins: set[tuple[str, str, int]] = set()
+                source_origin = _url_origin(source_url)
+                if source_origin:
+                    validated_origins.add(source_origin)
                 for record in collected.records:
                     url = str(record.url)
                     if url in seen:
                         continue
                     seen.add(url)
-                    ids, _ = await _capture_record(db, source, job, record, now)
+                    ids, _ = await _capture_record(
+                        db,
+                        source,
+                        job,
+                        record,
+                        now,
+                        products_by_url=products_by_url,
+                        snapshots_by_product_id=snapshots_by_product_id,
+                        price_snapshots_by_product_id=price_snapshots_by_product_id,
+                        validated_origins=validated_origins,
+                    )
                     notification_ids.extend(ids)
                 if previous_status == "failed":
                     event, ids = await _add_event(

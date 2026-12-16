@@ -197,12 +197,22 @@ async def update_source(
 
 @router.delete("/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_source(source_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    source = await owned_source(db, user, source_id)
-    product_ids = select(Product.id).where(Product.source_id == source.id)
+    owned_id = await db.scalar(
+        select(MonitoringSource.id).where(
+            MonitoringSource.id == source_id,
+            MonitoringSource.user_id == user.id,
+        )
+    )
+    if owned_id is None:
+        raise HTTPException(status_code=404, detail="Source not found")
+    product_ids = select(Product.id).where(Product.source_id == owned_id)
     await db.execute(delete(ChangeEvent).where(
-        or_(ChangeEvent.source_id == source.id, ChangeEvent.product_id.in_(product_ids))
+        or_(ChangeEvent.source_id == owned_id, ChangeEvent.product_id.in_(product_ids))
     ))
-    await db.delete(source)
+    await db.execute(delete(MonitoringSource).where(
+        MonitoringSource.id == owned_id,
+        MonitoringSource.user_id == user.id,
+    ))
     await db.commit()
     return None
 
